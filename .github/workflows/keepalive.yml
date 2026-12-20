@@ -1,0 +1,30 @@
+name: keepalive
+
+# Keeps the two Render free-tier services awake.
+# Render spins a free web service down after 15 minutes with no inbound traffic,
+# and the next request waits ~1 minute while it boots. For a chat bot that means
+# a customer writes and hears nothing for a minute, and any conversation in
+# progress is lost because the bot keeps state in memory.
+# A ping every 5 minutes keeps both services warm at no cost on a public repo.
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping the Telegram bot
+        run: |
+          curl -sS -m 120 -o /dev/null -w "telegram bot: %{http_code} in %{time_total}s\n" \
+            https://tahawy-store-bot.onrender.com/ || true
+      - name: Ping the WhatsApp bot
+        run: |
+          curl -sS -m 120 -o /dev/null -w "whatsapp bot: %{http_code} in %{time_total}s\n" \
+            https://tahawy-store-whatsapp.onrender.com/health || true
