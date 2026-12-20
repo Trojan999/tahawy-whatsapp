@@ -1,4 +1,4 @@
-# build: v6 menu and support buttons
+# build: v7 fail-closed webhook signatures
 """
 TAHAWY STORE - WhatsApp bot (Meta WhatsApp Cloud API).
 
@@ -560,7 +560,8 @@ def home():
 
 @app.get("/health")
 def health():
-    return {"ok": True, "configured": bool(TOKEN and PHONE_NUMBER_ID)}
+    return {"ok": True, "configured": bool(TOKEN and PHONE_NUMBER_ID),
+            "signature_enforced": bool(APP_SECRET)}
 
 
 @app.get("/webhook")
@@ -583,14 +584,16 @@ def tg_hook(key):
 @app.post("/webhook")
 def webhook():
     raw = request.get_data()
-    if APP_SECRET:
-        header = request.headers.get("X-Hub-Signature-256", "")
-        expected = "sha256=" + hmac.new(APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, header):
-            log("bad signature")
-            return "forbidden", 403
-    else:
-        log("WARNING: APP_SECRET not set, signature not verified")
+    if not APP_SECRET:
+        # Fail closed: without the app secret there is no way to tell Meta from
+        # anyone else, so nothing is accepted.
+        log("REJECTED webhook: APP_SECRET is not set, refusing every event")
+        return "app secret not configured", 403
+    header = request.headers.get("X-Hub-Signature-256", "")
+    expected = "sha256=" + hmac.new(APP_SECRET.encode(), raw, hashlib.sha256).hexdigest()
+    if not header or not hmac.compare_digest(expected, header):
+        log("REJECTED webhook: bad or missing signature")
+        return "forbidden", 403
     try:
         payload = request.get_json(force=True, silent=True) or {}
     except Exception:
@@ -601,6 +604,7 @@ def webhook():
 
 if __name__ == "__main__":
     log("starting", "configured=" + str(bool(TOKEN and PHONE_NUMBER_ID)), "telegram=" + str(bool(TG_TOKEN and TG_ADMIN)))
+    log("webhook signatures:", "ENFORCED" if APP_SECRET else "APP_SECRET MISSING - every POST will be refused")
     if TG_TOKEN and TG_SET_WEBHOOK and PUBLIC_URL:
         try:
             hook = f"{PUBLIC_URL}/tg/{TG_HOOK_KEY}"
