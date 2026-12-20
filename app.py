@@ -1,4 +1,4 @@
-# build: v5 telegram webhook auto-set
+# build: v6 menu and support buttons
 """
 TAHAWY STORE - WhatsApp bot (Meta WhatsApp Cloud API).
 
@@ -94,6 +94,45 @@ def send_text(wa_id, body):
             "type": "text",
             "text": {"body": body[:4096], "preview_url": False},
         }
+    )
+
+
+SUPPORT_LINK = "https://wa.me/201210111960"
+
+
+def send_buttons(wa_id, body, buttons=None):
+    """Message with quick-reply buttons (max 3). Falls back to plain text."""
+    if not buttons:
+        buttons = [("cmd:menu", "🏠 القائمة الرئيسية"), ("cmd:support", "🛟 للشكوى والدعم")]
+    r = graph_post(
+        {
+            "messaging_product": "whatsapp",
+            "to": wa_id,
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": body[:1024]},
+                "action": {
+                    "buttons": [
+                        {"type": "reply", "reply": {"id": i, "title": t[:20]}}
+                        for i, t in buttons[:3]
+                    ]
+                },
+            },
+        }
+    )
+    if getattr(r, "status_code", 200) >= 300:
+        send_text(wa_id, body + "\n\nاكتب: قائمة")
+
+
+def support_intro(wa_id, name=""):
+    s = get_session(wa_id, name)
+    s["step"] = "support"
+    send_text(
+        wa_id,
+        "🛟 للشكوى والدعم\n\n"
+        "اكتب شكوتك هنا وهنراجعها في أسرع وقت 🙏\n\n"
+        "أو كلّمنا مباشرة على واتساب:\n" + SUPPORT_LINK,
     )
 
 
@@ -321,11 +360,10 @@ def handle_text(wa_id, text, name=""):
         s["step"] = "done"
         order_id = next_order_id()
         s["order_id"] = order_id
-        send_text(
+        send_buttons(
             wa_id,
             "⏳ تم استلام طلبك وجاري مراجعة البيانات 🔍\n"
-            "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى\n\n"
-            "لو عايز تبدأ من الأول اكتب: قائمة",
+            "⏱️ الوقت المقدر من 1 إلى 10 دقائق كحد أقصى",
         )
         summary = (
             "🆕 طلب جديد (واتساب)\n"
@@ -343,8 +381,19 @@ def handle_text(wa_id, text, name=""):
                      order_id=order_id, wa_id=wa_id)
         return
 
+    if s["step"] == "support":
+        s["step"] = "done"
+        send_buttons(wa_id, "✅ وصلتنا شكوتك وهنراجعها ونرد عليك في أسرع وقت 🙏")
+        notify_admin(
+            "🛟 شكوى جديدة (واتساب)\n"
+            f"💬 رقم الواتساب: {wa_id}\n"
+            f"👤 الاسم: {s.get('name') or '-'}\n\n"
+            f"{t[:900]}"
+        )
+        return
+
     if s["step"] == "done":
-        send_text(wa_id, "طلبك تحت المراجعة ✅\nلو عايز طلب جديد اكتب: قائمة")
+        send_buttons(wa_id, "طلبك تحت المراجعة ✅")
         return
 
     new_session(wa_id, name)
@@ -394,6 +443,13 @@ def handle_message(msg):
             if pkg in PRICE:
                 choose_package(wa_id, pkg, name)
                 return
+        if rid == "cmd:menu":
+            new_session(wa_id, name)
+            send_packages(wa_id)
+            return
+        if rid == "cmd:support":
+            support_intro(wa_id, name)
+            return
         if rid.startswith("pay:"):
             handle_text(wa_id, "تم التحويل", name)
             return
@@ -428,14 +484,15 @@ def process(payload):
 # ---------------------------------------------------------------- telegram
 
 CONFIRM_TEXT = (
-    "✅ تم شحن طلبك بنجاح!\n"
-    "نتمنى لك وقت ممتع في اللعبة 🎮\n\n"
-    "لو عايز معاملة تانية اكتب: قائمة\n"
-    "للدعم: شات الدعم"
+    "🎉🎊 مبروووك تم الشحن 🎉🎊\n"
+    "🎮 نتمنى لك وقت ممتع في اللعبة\n"
+    "شكرا لانتظارك 🙏❤️ نتمنا تزورنا تاني 🥰\n\n"
+    "للدعم المباشر: " + SUPPORT_LINK
 )
 REJECT_TEXT = (
     "❌ للأسف مقدرناش نأكد تحويلك.\n\n"
-    "راجع بيانات التحويل وابعتلنا تاني، أو كلّمنا على شات الدعم وهنساعدك 🙏"
+    "راجع بيانات التحويل وابعتلنا تاني، أو كلّمنا على الدعم وهنساعدك 🙏\n\n"
+    "للدعم المباشر: " + SUPPORT_LINK
 )
 
 
@@ -485,11 +542,11 @@ def handle_tg_update(upd):
     action, order_id, wa_id = parts[1], parts[2], parts[3]
     log("tg callback", action, order_id, wa_id)
     if action == "ok":
-        send_text(wa_id, CONFIRM_TEXT)
+        send_buttons(wa_id, CONFIRM_TEXT)
         tg_answer(cq.get("id"), "تم إرسال رسالة التأكيد للعميل")
         tg_clear_buttons(cq.get("message") or {}, f"✅ تم الشحن — {order_id}")
     elif action == "no":
-        send_text(wa_id, REJECT_TEXT)
+        send_buttons(wa_id, REJECT_TEXT)
         tg_answer(cq.get("id"), "تم إرسال رسالة الرفض للعميل")
         tg_clear_buttons(cq.get("message") or {}, f"❌ تم الرفض — {order_id}")
 
