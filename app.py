@@ -1,4 +1,4 @@
-# build: v3 interactive package list
+# build: v4 telegram confirm/reject buttons
 """
 TAHAWY STORE - WhatsApp bot (Meta WhatsApp Cloud API).
 
@@ -17,6 +17,7 @@ Env vars (all config, no secrets in the file):
 
 import hashlib
 import hmac
+import json
 import os
 import threading
 import time
@@ -33,6 +34,7 @@ APP_SECRET = os.environ.get("APP_SECRET", "").strip()
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TG_ADMIN = os.environ.get("TELEGRAM_ADMIN_ID", "").strip()
 WALLET = os.environ.get("WALLET_NUMBER", "01210111960").strip()
+TG_HOOK_KEY = os.environ.get("TELEGRAM_HOOK_KEY", "tahawy-tg-2026").strip()
 
 GRAPH = "https://graph.facebook.com/v21.0"
 STORE = "TAHAWY STORE"
@@ -52,6 +54,8 @@ state = {}
 state_lock = threading.Lock()
 seen = []
 seen_lock = threading.Lock()
+orders = {}
+orders_lock = threading.Lock()
 counter = {"n": 0}
 counter_lock = threading.Lock()
 
@@ -151,17 +155,34 @@ def get_media(media_id):
         return None, None
 
 
-def notify_admin(text, photo=None, photo_type="image/jpeg"):
+def order_buttons(order_id, wa_id):
+    """Inline keyboard the admin taps to confirm or reject an order."""
+    if not (order_id and wa_id):
+        return None
+    return json.dumps(
+        {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ نعم تم الشحن", "callback_data": f"wa:ok:{order_id}:{wa_id}"},
+                    {"text": "❌ رفض", "callback_data": f"wa:no:{order_id}:{wa_id}"},
+                ]
+            ]
+        }
+    )
+
+
+def notify_admin(text, photo=None, photo_type="image/jpeg", order_id=None, wa_id=None):
     """Send the order to the admin's Telegram chat. Silent no-op if unconfigured."""
     if not (TG_TOKEN and TG_ADMIN):
         log("telegram not configured; order text:", text.replace("\n", " | "))
         return
+    markup = order_buttons(order_id, wa_id)
     try:
         if photo:
             ext = "png" if "png" in (photo_type or "") else "jpg"
             r = requests.post(
                 f"https://api.telegram.org/bot{TG_TOKEN}/sendPhoto",
-                data={"chat_id": TG_ADMIN, "caption": text[:1024]},
+                data={"chat_id": TG_ADMIN, "caption": text[:1024], **({"reply_markup": markup} if markup else {})},
                 files={"photo": (f"proof.{ext}", photo, photo_type or "image/jpeg")},
                 timeout=60,
             )
@@ -176,7 +197,7 @@ def notify_admin(text, photo=None, photo_type="image/jpeg"):
             log("telegram photo failed", r.status_code, r.text[:300])
         requests.post(
             f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
-            data={"chat_id": TG_ADMIN, "text": text},
+            data={"chat_id": TG_ADMIN, "text": text, **({"reply_markup": markup} if markup else {})},
             timeout=20,
         )
     except Exception as e:
@@ -314,7 +335,10 @@ def handle_text(wa_id, text, name=""):
             f"💬 رقم الواتساب: {wa_id}\n"
             f"👤 الاسم: {s.get('name') or '-'}"
         )
-        notify_admin(summary, s.get("proof"), s.get("proof_type", "image/jpeg"))
+        with orders_lock:
+            orders[order_id] = {"wa_id": wa_id, "pkg": s["pkg"], "pubg": s["pubg"]}
+        notify_admin(summary, s.get("proof"), s.get("proof_type", "image/jpeg"),
+                     order_id=order_id, wa_id=wa_id)
         return
 
     if s["step"] == "done":
@@ -399,6 +423,75 @@ def process(payload):
                     traceback.print_exc()
 
 
+# ---------------------------------------------------------------- telegram
+
+CONFIRM_TEXT = (
+    "✅ تم شحن طلبك بنجاح!\n"
+    "نتمنى لك وقت ممتع في اللعبة 🎮\n\n"
+    "لو عايز معاملة تانية اكتب: قائمة\n"
+    "للدعم: شات الدعم"
+)
+REJECT_TEXT = (
+    "❌ للأسف مقدرناش نأكد تحويلك.\n\n"
+    "راجع بيانات التحويل وابعتلنا تاني، أو كلّمنا على شات الدعم وهنساعدك 🙏"
+)
+
+
+def tg_answer(cb_id, text=""):
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/answerCallbackQuery",
+            data={"callback_query_id": cb_id, "text": text[:200]},
+            timeout=15,
+        )
+    except Exception as e:
+        log("tg answer error", e)
+
+
+def tg_clear_buttons(msg, note):
+    """Replace the inline keyboard with a one-line status so a second tap is impossible."""
+    try:
+        chat_id = ((msg.get("chat") or {}).get("id"))
+        mid = msg.get("message_id")
+        if not (chat_id and mid):
+            return
+        old = msg.get("caption") or msg.get("text") or ""
+        requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/editMessageReplyMarkup",
+            data={"chat_id": chat_id, "message_id": mid, "reply_markup": json.dumps({"inline_keyboard": []})},
+            timeout=15,
+        )
+        requests.post(
+            f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+            data={"chat_id": chat_id, "text": note},
+            timeout=15,
+        )
+        if old:
+            pass
+    except Exception as e:
+        log("tg edit error", e)
+
+
+def handle_tg_update(upd):
+    cq = upd.get("callback_query") or {}
+    data = (cq.get("data") or "").strip()
+    if not data:
+        return
+    parts = data.split(":")
+    if len(parts) < 4 or parts[0] != "wa":
+        return
+    action, order_id, wa_id = parts[1], parts[2], parts[3]
+    log("tg callback", action, order_id, wa_id)
+    if action == "ok":
+        send_text(wa_id, CONFIRM_TEXT)
+        tg_answer(cq.get("id"), "تم إرسال رسالة التأكيد للعميل")
+        tg_clear_buttons(cq.get("message") or {}, f"✅ تم الشحن — {order_id}")
+    elif action == "no":
+        send_text(wa_id, REJECT_TEXT)
+        tg_answer(cq.get("id"), "تم إرسال رسالة الرفض للعميل")
+        tg_clear_buttons(cq.get("message") or {}, f"❌ تم الرفض — {order_id}")
+
+
 # ---------------------------------------------------------------- web
 
 @app.get("/")
@@ -417,6 +510,15 @@ def verify():
     if args.get("hub.mode") == "subscribe" and args.get("hub.verify_token") == VERIFY_TOKEN:
         return args.get("hub.challenge", ""), 200
     return "forbidden", 403
+
+
+@app.post("/tg/<key>")
+def tg_hook(key):
+    if key != TG_HOOK_KEY:
+        return "forbidden", 403
+    upd = request.get_json(force=True, silent=True) or {}
+    threading.Thread(target=handle_tg_update, args=(upd,), daemon=True).start()
+    return "ok", 200
 
 
 @app.post("/webhook")
@@ -439,6 +541,14 @@ def webhook():
 
 
 if __name__ == "__main__":
-    log("starting", "configured=" + str(bool(TOKEN and PHONE_NUMBER_ID)))
+    log("starting", "configured=" + str(bool(TOKEN and PHONE_NUMBER_ID)), "telegram=" + str(bool(TG_TOKEN and TG_ADMIN)))
+    if TG_TOKEN:
+        try:
+            r = requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/getWebhookInfo", timeout=15)
+            info = (r.json() or {}).get("result") or {}
+            log("telegram webhook url:", (info.get("url") or "(none - polling)"),
+                "pending:", info.get("pending_update_count"))
+        except Exception as e:
+            log("telegram webhook info error", e)
     port = int(os.environ.get("PORT", 10000))
     app.run(host="0.0.0.0", port=port)
