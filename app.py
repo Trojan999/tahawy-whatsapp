@@ -1,4 +1,4 @@
-# build: v2 menu + package parser
+# build: v3 interactive package list
 """
 TAHAWY STORE - WhatsApp bot (Meta WhatsApp Cloud API).
 
@@ -87,6 +87,42 @@ def send_text(wa_id, body):
             "to": wa_id,
             "type": "text",
             "text": {"body": body[:4096], "preview_url": False},
+        }
+    )
+
+
+def send_packages(wa_id):
+    """Interactive list: one row per package, so the customer taps instead of typing."""
+    rows = [
+        {
+            "id": f"pkg:{pkg}",
+            "title": f"{pkg} — {price} جنيه",
+            "description": f"شحن {pkg.replace('UC', '')} شدة ببجي",
+        }
+        for pkg, price in CASH
+    ]
+    graph_post(
+        {
+            "messaging_product": "whatsapp",
+            "to": wa_id,
+            "type": "interactive",
+            "interactive": {
+                "type": "list",
+                "header": {"type": "text", "text": STORE},
+                "body": {
+                    "text": (
+                        "مرحبًا بك في " + STORE + "\n"
+                        "شحن سريع وآمن وبسعر مناسب لك\n\n"
+                        "اختر الباقة من القائمة 👇\n"
+                        "(أو اكتب رقمها أو حجمها: 1 أو 60UC)"
+                    )
+                },
+                "footer": {"text": "مواعيد العمل من 9 صباحًا حتى 11 مساءً"},
+                "action": {
+                    "button": "اعرض الباقات",
+                    "sections": [{"title": "الباقات المتاحة", "rows": rows}],
+                },
+            },
         }
     )
 
@@ -187,6 +223,18 @@ def parse_package(text):
     return None
 
 
+def choose_package(wa_id, pkg, name=""):
+    s = get_session(wa_id, name)
+    s["pkg"] = pkg
+    s["step"] = "player_id"
+    send_text(
+        wa_id,
+        f"✅ اخترت {pkg} — {PRICE[pkg]} جنيه\n\n"
+        "اكتب ID اللاعب في ببجي.\n"
+        "هتلاقيه في اللعبة: البروفايل ← ID",
+    )
+
+
 def new_session(wa_id, name=""):
     with state_lock:
         state[wa_id] = {"step": "menu", "name": name}
@@ -207,24 +255,20 @@ def handle_text(wa_id, text, name=""):
     low = t.lower()
     s = get_session(wa_id, name)
 
-    if low in ("قائمة", "القائمة", "منيو", "menu", "start", "ابدأ", "ابدا", "/start", "0"):
+    if low in ("قائمة", "القائمة", "منيو", "menu", "start", "ابدأ", "ابدا", "/start", "0",
+               "hi", "hello", "hey", "السلام عليكم", "مرحبا", "مرحباً", "هاي",
+               "صباح الخير", "مساء الخير", "ازيك", "إزيك"):
         new_session(wa_id, name)
-        send_text(wa_id, menu_text())
+        send_packages(wa_id)
         return
 
     if s["step"] == "menu":
         pkg = parse_package(t)
         if not pkg:
-            send_text(wa_id, "مش فاهم اختيارك 🙏\n\n" + menu_text())
+            send_text(wa_id, "مش فاهم اختيارك 🙏 اختار من القائمة:")
+            send_packages(wa_id)
             return
-        s["pkg"] = pkg
-        s["step"] = "player_id"
-        send_text(
-            wa_id,
-            f"✅ اخترت {pkg} — {PRICE[pkg]} جنيه\n\n"
-            "اكتب ID اللاعب في ببجي.\n"
-            "هتلاقيه في اللعبة: البروفايل ← ID",
-        )
+        choose_package(wa_id, pkg, name)
         return
 
     if s["step"] == "player_id":
@@ -287,7 +331,8 @@ def handle_image(wa_id, media_id, mime, name=""):
         send_text(wa_id, "وصلت الصورة ✅ بس محتاجين تكمل الطلب الأول.\nاكتب: قائمة")
         return
     if s["step"] == "menu":
-        send_text(wa_id, "وصلت الصورة ✅\n" + menu_text())
+        send_text(wa_id, "وصلت الصورة ✅ اختار الباقة من القائمة:")
+        send_packages(wa_id)
         return
     body, ctype = get_media(media_id)
     if body is None:
@@ -311,14 +356,24 @@ def handle_message(msg):
     elif mtype == "image":
         img = msg.get("image") or {}
         handle_image(wa_id, img.get("id"), img.get("mime_type"), name)
-    elif mtype in ("button", "interactive"):
-        reply = ""
-        if mtype == "button":
-            reply = (msg.get("button") or {}).get("text", "")
-        else:
-            inter = msg.get("interactive") or {}
-            reply = ((inter.get("button_reply") or {}).get("title")
-                     or (inter.get("list_reply") or {}).get("title") or "")
+    elif mtype == "interactive":
+        inter = msg.get("interactive") or {}
+        lr = inter.get("list_reply") or {}
+        br = inter.get("button_reply") or {}
+        rid = (lr.get("id") or br.get("id") or "").strip()
+        title = (lr.get("title") or br.get("title") or "").strip()
+        log("interactive reply", rid or title)
+        if rid.startswith("pkg:"):
+            pkg = rid[4:]
+            if pkg in PRICE:
+                choose_package(wa_id, pkg, name)
+                return
+        if rid.startswith("pay:"):
+            handle_text(wa_id, "تم التحويل", name)
+            return
+        handle_text(wa_id, title or rid, name)
+    elif mtype == "button":
+        reply = (msg.get("button") or {}).get("text", "")
         handle_text(wa_id, reply, name)
     else:
         send_text(wa_id, "محتاج رد بالكتابة أو صورة التحويل 📸\nاكتب: قائمة")
