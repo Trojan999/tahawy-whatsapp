@@ -1,4 +1,4 @@
-# build: v4 telegram confirm/reject buttons
+# build: v5 telegram webhook auto-set
 """
 TAHAWY STORE - WhatsApp bot (Meta WhatsApp Cloud API).
 
@@ -35,6 +35,8 @@ TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TG_ADMIN = os.environ.get("TELEGRAM_ADMIN_ID", "").strip()
 WALLET = os.environ.get("WALLET_NUMBER", "01210111960").strip()
 TG_HOOK_KEY = os.environ.get("TELEGRAM_HOOK_KEY", "tahawy-tg-2026").strip()
+TG_SET_WEBHOOK = os.environ.get("TELEGRAM_SET_WEBHOOK", "").strip().lower() in ("1", "true", "yes")
+PUBLIC_URL = (os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("PUBLIC_URL") or "").rstrip("/")
 
 GRAPH = "https://graph.facebook.com/v21.0"
 STORE = "TAHAWY STORE"
@@ -542,6 +544,17 @@ def webhook():
 
 if __name__ == "__main__":
     log("starting", "configured=" + str(bool(TOKEN and PHONE_NUMBER_ID)), "telegram=" + str(bool(TG_TOKEN and TG_ADMIN)))
+    if TG_TOKEN and TG_SET_WEBHOOK and PUBLIC_URL:
+        try:
+            hook = f"{PUBLIC_URL}/tg/{TG_HOOK_KEY}"
+            r = requests.post(
+                f"https://api.telegram.org/bot{TG_TOKEN}/setWebhook",
+                data={"url": hook, "allowed_updates": json.dumps(["callback_query"])},
+                timeout=20,
+            )
+            log("telegram setWebhook", hook, "->", r.status_code, (r.text or "")[:200])
+        except Exception as e:
+            log("telegram setWebhook error", e)
     if TG_TOKEN:
         try:
             r = requests.get(f"https://api.telegram.org/bot{TG_TOKEN}/getWebhookInfo", timeout=15)
